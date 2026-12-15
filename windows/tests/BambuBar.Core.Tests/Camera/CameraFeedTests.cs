@@ -55,6 +55,7 @@ public class CameraFeedTests
         public CameraConfig Config { get; } = config;
         public Action<CameraEvent>? OnEvent { get; set; }
         public Action<string>? Log { get; set; }
+        public Task Completion { get; set; } = Task.CompletedTask;
         public bool Started { get; private set; }
         public bool Stopped { get; private set; }
         public void Start() => Started = true;
@@ -150,6 +151,7 @@ public class CameraFeedTests
         Assert.Equal("H.264 · 1920×1080", _feed.Detail);
         Assert.Equal(16.0 / 9, _feed.AspectRatio, 6);
         Current.Send(Video(0, keyframe: true));
+        Decoder.Show(new CameraFrame(4, 4));
         Assert.Equal(new State.Live(), _feed.State);
     }
 
@@ -441,24 +443,108 @@ public class CameraFeedTests
         Assert.Equal([1, 3, 6, 12, 30, 30, 30], delays);
     }
 
-    /// <summary>A stream that was fine and dropped once reconnects quietly; going live again resets the back-off.</summary>
+    [Theory]
+    [InlineData(CameraTransport.Jpeg)]
+    [InlineData(CameraTransport.Rtsps)]
+    public void UndecodableTrafficCannotKeepAFrozenPictureLive(CameraTransport transport)
+    {
+        _situation = _situation! with { Transport = transport };
+        Watch();
+        var input = transport == CameraTransport.Jpeg ? new CameraEvent.Image([1], 4, 4) : Video(0, keyframe: true);
+        Current.Send(input);
+        Decoder.Show(new CameraFrame(4, 4));
+        _clock.Advance(10);
+        Decoder.Show(new CameraFrame(4, 4));
+        _clock.Advance(14);
+        Current.Send(input);
+        Assert.IsType<State.Live>(_feed.State);
+        var stalled = Current;
+        _clock.Advance(1);
+        Assert.True(stalled.Stopped);
+        Assert.True(Decoder.Disposed);
+        Assert.IsType<State.Failed>(_feed.State);
+        Assert.Null(_feed.Frame);
+        _clock.Advance(1);
+        Assert.NotSame(stalled, Current);
+        Current.Send(input);
+        Assert.IsType<State.Connecting>(_feed.State);
+        Decoder.Show(new CameraFrame(4, 4));
+        Assert.IsType<State.Live>(_feed.State);
+    }
+
     [Fact]
-    public void ALiveStreamThatDropsOnceReconnectsQuietly()
+    public void RetryDuringBackoffImmediatelyStartsAFreshAttempt()
+    {
+        Watch();
+        Current.Send(new CameraEvent.Failed(new CameraFailure.Closed()));
+        _clock.Advance(1);
+        Current.Send(new CameraEvent.Failed(new CameraFailure.Closed()));
+        Assert.Equal(TimeSpan.FromSeconds(3), Assert.Single(_clock.Pending));
+        _feed.TryAgain();
+        Assert.Equal(3, _clients.Count);
+        Assert.Empty(_clock.Pending);
+        Current.Send(new CameraEvent.Failed(new CameraFailure.Closed()));
+        Assert.Equal(TimeSpan.FromSeconds(1), Assert.Single(_clock.Pending));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void ShutdownReleasesCamerasViewsRendererAndTrayInOrder(bool failingCamera)
     {
         Watch();
         Current.Send(Video(0, keyframe: true));
-        Current.Send(new CameraEvent.Failed(new CameraFailure.Closed()));
-        Assert.Equal(new State.Live(), _feed.State);
-        Assert.Equal(["decode 0", "reset"], Decoder.Calls);
-        _clock.Advance(1);
-        Assert.Equal(new State.Live(), _feed.State);
-        Current.Send(new CameraEvent.Failed(new CameraFailure.Closed()));
-        Assert.Equal(new State.Failed("The printer closed the camera connection.", Retrying: true), _feed.State);
-        _clock.Advance(3);
+        if (failingCamera) Current.Completion = Task.FromException(new IOException("socket closed"));
+        var order = new List<string>();
+        ShutdownSequence.Release([_feed], () =>
+        {
+            Assert.True(Current.Stopped);
+            Assert.True(Decoder.Disposed);
+            order.Add("views");
+        }, () => order.Add("device"), () => order.Add("printers"), () => order.Add("tray"),
+            () => order.Add("widgets"), (_, release) => release());
+        Assert.Equal(["views", "device", "printers", "tray", "widgets"], order);
+    }
+
+    [Fact]
+    public async Task ShutdownStopsFeedBeforeWaitingAndBoundsAStuckWorker()
+    {
+        Watch();
         Current.Send(Video(0, keyframe: true));
-        Assert.Equal(new State.Live(), _feed.State);
-        Current.Send(new CameraEvent.Failed(new CameraFailure.Closed()));
-        Assert.Equal(1, _clock.Pending.Single().TotalSeconds);
+        var stopped = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        Current.Completion = stopped.Task;
+        CameraFeed.CloseAll([_feed], TimeSpan.Zero);
+        Assert.True(Current.Stopped);
+        Assert.True(Decoder.Disposed);
+        stopped.SetResult();
+        await _feed.WhenStopped.WaitAsync(TimeSpan.FromSeconds(1), TestContext.Current.CancellationToken);
+        _clock.Advance(60);
+        _feed.ViewersChanged();
+        _feed.Update();
+        _feed.TryAgain();
+        Assert.Single(_clients);
+        Assert.Empty(_clock.Pending);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void ManualReplacementGivesTheOldTransportTimeToClose(bool restart)
+    {
+        Watch();
+        var stopped = new TaskCompletionSource();
+        Current.Completion = stopped.Task;
+        if (restart) _feed.Restart(); else _feed.TryAgain();
+        _feed.ViewersChanged();
+        Assert.Single(_clients);
+        Assert.IsType<State.Connecting>(_feed.State);
+        _clock.Advance(0.39);
+        Assert.Single(_clients);
+        _clock.Advance(0.02);
+        Assert.Equal(2, _clients.Count);
+        stopped.SetException(new IOException("old transport failed during close"));
+        CameraFeed.CloseAll([_feed], TimeSpan.FromSeconds(1));
+        Assert.True(_feed.WhenStopped.IsCompletedSuccessfully);
     }
 
     [Fact]

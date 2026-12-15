@@ -92,6 +92,7 @@ public interface ICameraClient
     Action<string>? Log { get; set; }
     void Start();
     void Stop();
+    Task Completion => Task.CompletedTask;
 }
 
 public static class CameraClient
@@ -109,9 +110,11 @@ internal sealed class CameraQueue : SynchronizationContext
 {
     private readonly Channel<Action> _work = Channel.CreateUnbounded<Action>(new() { SingleReader = true });
 
+    public Task Completion { get; }
+
     public CameraQueue(Action<Exception> onError)
     {
-        _ = Task.Run(async () =>
+        Completion = Task.Run(async () =>
         {
             var previous = Current;
             await foreach (var work in _work.Reader.ReadAllAsync().ConfigureAwait(false))
@@ -157,6 +160,7 @@ internal sealed class CameraSocket
     private Socket? _socket;
     private SslStream? _stream;
     private Task? _writer;
+    public Task Completion { get; private set; } = Task.CompletedTask;
     // Read and written on the queue only.
     private bool _closed;
 
@@ -175,7 +179,11 @@ internal sealed class CameraSocket
         Log?.Invoke($"connecting to {_host}:{_port}");
         var token = _stop.Token;
         var connectTimeout = timeout ?? TimeSpan.FromSeconds(10);
-        _ = Task.Run(() => RunAsync(connectTimeout, token), CancellationToken.None);
+        Completion = Task.Run(async () =>
+        {
+            await RunAsync(connectTimeout, token).ConfigureAwait(false);
+            if (_writer is { } writer) await writer.ConfigureAwait(false);
+        });
     }
 
     public void Send(byte[] data)
@@ -208,6 +216,7 @@ internal sealed class CameraSocket
     {
         Socket? socket;
         SslStream? stream;
+        _stop.Cancel();
         lock (_gate)
         {
             socket = _socket;
@@ -215,9 +224,10 @@ internal sealed class CameraSocket
             _socket = null;
             _stream = null;
         }
-        _stop.Cancel();
         try { stream?.Dispose(); } catch (Exception) { }
         try { socket?.Dispose(); } catch (Exception) { }
+        _ = Completion.ContinueWith(_ => _stop.Dispose(), CancellationToken.None,
+            TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
     }
 
     private async Task RunAsync(TimeSpan connectTimeout, CancellationToken token)
@@ -250,7 +260,11 @@ internal sealed class CameraSocket
                 if (token.IsCancellationRequested) { stream.Dispose(); return; }
                 _stream = stream;
             }
-            await stream.AuthenticateAsClientAsync(MqttClient.TlsOptions(_host, Verify), token).ConfigureAwait(false);
+            using (var handshake = CancellationTokenSource.CreateLinkedTokenSource(token))
+            {
+                handshake.CancelAfter(connectTimeout);
+                await stream.AuthenticateAsClientAsync(MqttClient.TlsOptions(_host, Verify), handshake.Token).ConfigureAwait(false);
+            }
             var writer = Task.Run(() => WriteLoopAsync(stream, token), CancellationToken.None);
             lock (_gate) _writer = writer;
             _queue.Run(() =>
@@ -264,6 +278,10 @@ internal sealed class CameraSocket
         catch (Exception) when (token.IsCancellationRequested)
         {
             // Closed by the owner.
+        }
+        catch (OperationCanceledException)
+        {
+            Fail(new CameraFailure.TimedOut());
         }
         catch (AuthenticationException e)
         {
@@ -301,9 +319,11 @@ internal sealed class CameraSocket
     private async Task ReadLoopAsync(SslStream stream, CancellationToken token)
     {
         var chunk = new byte[512 * 1024];
+        using var idle = CancellationTokenSource.CreateLinkedTokenSource(token);
         while (!token.IsCancellationRequested)
         {
-            var read = await stream.ReadAsync(chunk, token).ConfigureAwait(false);
+            idle.CancelAfter(TimeSpan.FromSeconds(15));
+            var read = await stream.ReadAsync(chunk, idle.Token).ConfigureAwait(false);
             if (read == 0)
             {
                 Fail(new CameraFailure.Closed());

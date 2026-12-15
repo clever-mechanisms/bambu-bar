@@ -188,6 +188,7 @@ public partial class App : Application
     /// </summary>
     private void ReleaseMemorySoon(TimeSpan? delay = null)
     {
+        if (CrashLog.Quitting) return;
         var wait = delay ?? TimeSpan.FromSeconds(2);
         if (_releaseTimer is null)
         {
@@ -219,7 +220,7 @@ public partial class App : Application
     /// <summary>The tray panel, built on first use (or ahead of it by <see cref="PanelWarmup"/>).</summary>
     private PanelWindow? EnsurePanel()
     {
-        if (_store is null || _settings is null) return null;
+        if (CrashLog.Quitting || _store is null || _settings is null) return null;
         if (_panel is null)
         {
             var view = new PanelView(_store, _settings, AppTheme.Current, animate: true) { ShowsSupport = !(_license?.HasAccess ?? false) };
@@ -302,7 +303,7 @@ public partial class App : Application
     /// <summary>Opens (or brings forward) the window, at <paramref name="page"/> when given.</summary>
     private MainWindow? ShowWindow(AppPage? page = null)
     {
-        if (_store is null || _settings is null) return null;
+        if (CrashLog.Quitting || _store is null || _settings is null) return null;
         _firewallChecksEnabled = true;
         if (_window is null)
         {
@@ -388,6 +389,7 @@ public partial class App : Application
 
     private void Quit()
     {
+        if (CrashLog.Quitting) return;
         var waiting = _updates?.VerifyInstallerForQuit();
         Release();
         // "Download and install updates automatically": one downloaded and verified in the background installs as the
@@ -397,13 +399,14 @@ public partial class App : Application
             try { Process.Start(new ProcessStartInfo(waiting, "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART") { UseShellExecute = false })?.Dispose(); }
             catch (System.ComponentModel.Win32Exception e) { CrashLog.Write("installing the downloaded update", e); }
         }
-        Shutdown();
+        Shutdown(0);
     }
 
     /// <summary>Starts a fresh copy and quits this one, so a new language takes effect (the Mac's
     /// AppLanguage.relaunch). The new copy opens its window, whatever this one was started with.</summary>
     private void Restart()
     {
+        if (CrashLog.Quitting) return;
         var exe = Environment.ProcessPath;
         Release();
         if (exe is not null)
@@ -415,7 +418,7 @@ public partial class App : Application
             try { Process.Start(start)?.Dispose(); }
             catch (System.ComponentModel.Win32Exception) { /* Couldn't start: the person opens it again. */ }
         }
-        Shutdown();
+        Shutdown(0);
     }
 
     /// <summary>Lets go of everything: the window, panel, tray icon, printers, widgets and the single-instance lock.</summary>
@@ -426,19 +429,25 @@ public partial class App : Application
         _releaseTimer?.Stop();
         SystemEvents.PowerModeChanged -= OnPowerModeChanged;
         SystemEvents.SessionSwitch -= OnSessionSwitch;
-        CrashLog.Step("cameras", CameraWindow.CloseAll);
-        CrashLog.Step("window", () => _window?.Close());
-        CrashLog.Step("panel", () => _panel?.Quit());
-        CrashLog.Step("3d", Renderer3D.DisposeEffects);
-        CrashLog.Step("updates", () => _updates?.Stop());
-        CrashLog.Step("license", () => _license?.Stop());
-        // The printers before the tray icon, which shows their state to the end.
-        CrashLog.Step("printers", () => _store?.Dispose());
-        CrashLog.Step("tray", () => _tray?.Dispose());
-        // Widgets close with the app (O5).
-        CrashLog.Step("widgets", () => _widgets?.Dispose());
+        ShutdownSequence.Release(_store?.Sessions.Select(s => s.Camera) ?? [], CloseViews, Renderer3D.ReleaseIfIdle,
+            StopPrinterServices, () => _tray?.Dispose(), () => _widgets?.Dispose(), CrashLog.Step);
         CrashLog.Step("single instance", () => _instance?.Dispose());
         _instance = null;
+    }
+
+    private void CloseViews()
+    {
+        CrashLog.Step("camera windows", CameraWindow.CloseAll);
+        CrashLog.Step("3d views", PrinterModelView.CloseViewports);
+        CrashLog.Step("window", () => _window?.Close());
+        CrashLog.Step("panel", () => _panel?.Quit());
+    }
+
+    private void StopPrinterServices()
+    {
+        CrashLog.Step("updates", () => _updates?.Stop());
+        CrashLog.Step("license", () => _license?.Stop());
+        CrashLog.Step("printers", () => _store?.Dispose());
     }
 
     [System.Runtime.InteropServices.LibraryImport("user32.dll")]

@@ -30,6 +30,15 @@ internal sealed class JpegCameraClient : ICameraClient
         _queue = new CameraQueue(e => Finish(new CameraFailure.Malformed(e.Message)));
     }
 
+    private Task _socketClosed = Task.CompletedTask;
+    public Task Completion => DrainAsync();
+
+    private async Task DrainAsync()
+    {
+        await _queue.Completion.ConfigureAwait(false);
+        await _socketClosed.ConfigureAwait(false);
+    }
+
     public void Start() => _queue.Run(Open);
 
     public void Stop() => _queue.Run(() => Finish(null));
@@ -121,6 +130,7 @@ internal sealed class JpegCameraClient : ICameraClient
         _watchdog = null;
         if (_socket is not null) _socket.OnClose = null;
         _socket?.Close();
+        _socketClosed = _socket?.Completion ?? Task.CompletedTask;
         _socket = null;
         if (failure is not null)
         {

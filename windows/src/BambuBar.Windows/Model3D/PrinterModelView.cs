@@ -156,6 +156,15 @@ public sealed class PrinterModelView : Grid
         }
     }
 
+    internal static void CloseViewports()
+    {
+        WeakReference<PrinterModelView>[] snapshot;
+        lock (Views) snapshot = Views.ToArray();
+        foreach (var reference in snapshot)
+            if (reference.TryGetTarget(out var view) && view._viewport is not null)
+                Platform.CrashLog.Step("releasing a 3D viewport", view.DropViewport);
+    }
+
     /// <summary>Releases the Direct3D viewport while this view is off screen so an idle hidden panel doesn't hold
     /// GPU render targets; the next time the view comes on screen it shows the drawing immediately and rebuilds 3D.</summary>
     public void ReleaseViewport()

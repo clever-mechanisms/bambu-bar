@@ -35,7 +35,7 @@ internal sealed class RtspCameraClient : ICameraClient
     private bool _playing;
     private bool _started;
     private int _frames;
-    private long _lastPacket = Environment.TickCount64;
+    private long _lastFrame = Environment.TickCount64;
     private long _openedAt = Environment.TickCount64;
     private bool _finished;
 
@@ -46,6 +46,15 @@ internal sealed class RtspCameraClient : ICameraClient
         _url = $"rtsps://{config.Host}:{CameraTransport.Rtsps.Port()}/streaming/live/1";
         _events = new EventPump<CameraEvent>(e => OnEvent?.Invoke(e));
         _queue = new CameraQueue(e => Finish(new CameraFailure.Malformed(e.Message)));
+    }
+
+    private Task _socketClosed = Task.CompletedTask;
+    public Task Completion => DrainAsync();
+
+    private async Task DrainAsync()
+    {
+        await _queue.Completion.ConfigureAwait(false);
+        await _socketClosed.ConfigureAwait(false);
     }
 
     public void Start() => _queue.Run(Open);
@@ -66,7 +75,7 @@ internal sealed class RtspCameraClient : ICameraClient
         socket.OnClose = Finish;
         _socket = socket;
         _openedAt = Environment.TickCount64;
-        _lastPacket = Environment.TickCount64;
+        _lastFrame = Environment.TickCount64;
         socket.Open();
 
         _watchdog = new Timer(_ => _queue.Run(() =>
@@ -74,7 +83,9 @@ internal sealed class RtspCameraClient : ICameraClient
             if (_finished) return;
             if (_playing)
             {
-                if (Environment.TickCount64 - _lastPacket > 10_000) Finish(new CameraFailure.TimedOut());
+                // A viewer may join mid-GOP and must wait for an IDR before any frame is usable.
+                var deadline = _frames == 0 ? 15_000 : 10_000;
+                if (Environment.TickCount64 - _lastFrame >= deadline) Finish(new CameraFailure.TimedOut());
             }
             else if (Environment.TickCount64 - _openedAt > 20_000)
             {
@@ -213,7 +224,7 @@ internal sealed class RtspCameraClient : ICameraClient
                 break;
             case "PLAY":
                 _playing = true;
-                _lastPacket = Environment.TickCount64;
+                _lastFrame = Environment.TickCount64;
                 break;
         }
     }
@@ -221,7 +232,6 @@ internal sealed class RtspCameraClient : ICameraClient
     private void HandleRtp(byte[] packet)
     {
         if (packet[0] >> 6 != 2 || _depacketizer is not { } depacketizer) return;
-        _lastPacket = Environment.TickCount64;
         var csrcs = packet[0] & 0x0F;
         var start = 12 + 4 * csrcs;
         if ((packet[0] & 0x10) != 0) // header extension
@@ -237,6 +247,7 @@ internal sealed class RtspCameraClient : ICameraClient
         var timestamp = (uint)packet[4] << 24 | (uint)packet[5] << 16 | (uint)packet[6] << 8 | packet[7];
         foreach (var frame in depacketizer.Push(packet.AsSpan(start, end - start), sequence, timestamp, marker))
         {
+            _lastFrame = Environment.TickCount64;
             _frames++;
             if (!_started && depacketizer.Format is { } format)
             {
@@ -276,6 +287,7 @@ internal sealed class RtspCameraClient : ICameraClient
         {
             _socket?.Close();
         }
+        _socketClosed = _socket?.Completion ?? Task.CompletedTask;
         _socket = null;
         if (failure is not null)
         {

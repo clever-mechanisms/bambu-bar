@@ -37,7 +37,7 @@ public static class Renderer3D
     public static bool IsSoftware => _effects?.DriverType == SharpDX.Direct3D.DriverType.Warp;
 
     /// <summary>Off by request or after a failure; the views then show the drawing.</summary>
-    public static bool IsOff => _offReason is not null || Requested() == Mode.Off;
+    public static bool IsOff => Platform.CrashLog.Quitting || _offReason is not null || Requested() == Mode.Off;
 
     public static string? OffReason => _offReason ?? (Requested() == Mode.Off ? "turned off (--no-3d or BAMBUBAR_3D=off)" : null);
 
@@ -70,6 +70,7 @@ public static class Renderer3D
     {
         get
         {
+            if (Platform.CrashLog.Quitting) return null;
             if (_tried) return _offReason is null ? _effects : null;
             _tried = true;
             var mode = Requested();

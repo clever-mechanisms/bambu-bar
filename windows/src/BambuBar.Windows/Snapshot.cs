@@ -429,7 +429,7 @@ public static class Snapshot
     }
 
     /// <summary>A camera that sends what it's given (a JPEG still, or a failure) and nothing else.</summary>
-    private sealed class StillCamera(byte[]? jpeg, (int Width, int Height) size, CameraFailure? failure) : ICameraClient
+    internal sealed class StillCamera(byte[]? jpeg, (int Width, int Height) size, CameraFailure? failure) : ICameraClient
     {
         public Action<CameraEvent>? OnEvent { get; set; }
         public Action<string>? Log { get; set; }
@@ -493,6 +493,7 @@ public static class Snapshot
             if (live.Frame is null) errors.Add($"camera.png: no picture was decoded ({live.State})");
             else if (live.Frame.Width != width || live.Frame.Height != height) errors.Add($"camera.png: decoded {live.Frame.Width}×{live.Frame.Height}, sent {width}×{height}");
             var sheet = new System.Windows.Controls.StackPanel { Background = new SolidColorBrush(Color.FromRgb(0xF3, 0xF3, 0xF3)) };
+            sheet.Resources = ThemeResources.Create(AppTheme.Current);
             sheet.Children.Add(new System.Windows.Controls.Border { Child = window, Margin = new Thickness(16, 16, 16, 0), HorizontalAlignment = HorizontalAlignment.Left });
             sheet.Children.Add(row);
             sheet.Measure(new Size(double.PositiveInfinity, double.PositiveInfinity));
@@ -632,7 +633,7 @@ public static class Snapshot
     }
 
     /// <summary>The printer art on a dark backdrop, as a JPEG: something recognisable for the camera to show.</summary>
-    private static byte[] PrinterJpeg(int width, int height)
+    internal static byte[] PrinterJpeg(int width, int height)
     {
         var visual = new DrawingVisual();
         using (var dc = visual.RenderOpen())

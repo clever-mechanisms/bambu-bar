@@ -114,6 +114,7 @@ public sealed class PrinterSession : Observable, IDisposable
 
     public void Dispose()
     {
+        Camera.Dispose();
         Stop();
         _pendingTimer?.Dispose();
         _connection.Dispose();

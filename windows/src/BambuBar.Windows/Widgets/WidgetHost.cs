@@ -27,10 +27,16 @@ public sealed partial class WidgetHost : IDisposable
     private readonly string _installedSkins;
     private readonly string _rainmeterExe;
     private readonly string _bambuBarExe;
-    private Process? _process;
+    internal Func<ProcessStartInfo, Process?> StartProcess { get; init; } = Process.Start;
+    internal Action<string> Warn { get; init; } = message => Trace.TraceWarning("Rainmeter helper: {0}", message);
+    private volatile Process? _process;
+    // Launch, adoption, exit notifications and quit run in order on the pool. Closing a generation
+    // invalidates both queued launches and delayed crash restarts before waiting for its private PID.
+    private readonly Lock _workLock = new();
+    private Task _pending = Task.CompletedTask;
+    private int _generation;
     private int _crashes;
     private DateTime _started;
-    private bool _quitting;
     private volatile bool _hasWidgets;
 
     /// <param name="installFolder">Where the installer put BambuBar.exe, <c>Rainmeter\</c> and <c>Skins\</c>.</param>
@@ -90,13 +96,11 @@ public sealed partial class WidgetHost : IDisposable
         WriteSettings();
         Revive();
         _hasWidgets = Widgets.Count > 0;
-        if (_hasWidgets) _ = Launch();
-        // No widgets, but ours left running from before: it goes.
-        else if (Running() is { } stray)
+        Queue(() =>
         {
-            Adopt(stray);
-            Quit();
-        }
+            if (_hasWidgets) EnsureRunning();
+            else if (Running() is { } stray) StopProcess(stray);
+        });
     }
 
     /// <summary>Puts a new widget on the desktop, top right of the work area, staggered (Rainmeter keeps positions after).</summary>
@@ -110,11 +114,7 @@ public sealed partial class WidgetHost : IDisposable
         _hasWidgets = true;
         // A Rainmeter we start reads Active=1 from Rainmeter.ini; one already running (ours, or adopted by Launch)
         // needs the bang. !ActivateConfig rescans the skins folder when it doesn't know the config yet.
-        if (_process is { HasExited: false } || !Launch())
-        {
-            Bang("!RefreshApp");
-            Bang($"!ActivateConfig \"{widget.Config}\" \"Widget.ini\"");
-        }
+        Queue(() => EnsureRunning(widget.Config));
         Changed?.Invoke();
         return widget;
     }
@@ -123,7 +123,7 @@ public sealed partial class WidgetHost : IDisposable
     public void Change(Widget widget, Size size, string? serial)
     {
         WriteStub(widget with { Size = size, Serial = serial });
-        Bang($"!Refresh \"{widget.Config}\"");
+        SendConfigCommand($"!Refresh \"{widget.Config}\"");
         Changed?.Invoke();
     }
 
@@ -132,7 +132,7 @@ public sealed partial class WidgetHost : IDisposable
     public void KeepOnTop(Widget widget, bool onTop)
     {
         var value = onTop ? 1 : -2;
-        Bang($"!ZPos {value} \"{widget.Config}\"");
+        SendConfigCommand($"!ZPos {value} \"{widget.Config}\"");
         WritePrivateProfileString(widget.Config, "AlwaysOnTop", value.ToString(System.Globalization.CultureInfo.InvariantCulture), IniPath);
         Changed?.Invoke();
     }
@@ -149,7 +149,7 @@ public sealed partial class WidgetHost : IDisposable
             throw new Win32Exception(Marshal.GetLastPInvokeError());
         BackgroundTransparency = percent;
         // New and refreshed skins read App.inc. Active skins repaint only the background.
-        Bang($"!CommandMeasure MeasureScript \"SetBackgroundTransparency({value})\" *");
+        SendConfigCommand($"!CommandMeasure MeasureScript \"SetBackgroundTransparency({value})\" *");
     }
 
     /// <summary>The widget a right-click names: its config (<c>BambuBar\W3</c>, Rainmeter's #CURRENTCONFIG#).</summary>
@@ -180,7 +180,7 @@ public sealed partial class WidgetHost : IDisposable
 
     public void Remove(Widget widget)
     {
-        Bang($"!DeactivateConfig \"{widget.Config}\"");
+        SendConfigCommand($"!DeactivateConfig \"{widget.Config}\"");
         try { Directory.Delete(Path.Combine(SkinsFolder, widget.Config), recursive: true); } catch (IOException) { }
         // No widgets left: Rainmeter would show its own tray icon with nothing loaded (§4.14), so it goes.
         _hasWidgets = Widgets.Count > 0;
@@ -271,24 +271,53 @@ public sealed partial class WidgetHost : IDisposable
 
     // MARK: Rainmeter
 
-    /// <summary>Starts our Rainmeter, or adopts ours if it already runs. True only when a new one was started (it
-    /// then loads every active config from Rainmeter.ini by itself).</summary>
+    private Task Queue(Action work, int? generation = null)
+    {
+        lock (_workLock)
+        {
+            var expected = generation ?? _generation;
+            return _pending = _pending.ContinueWith(_ =>
+            {
+                if (expected != Volatile.Read(ref _generation)) return;
+                try { work(); }
+                catch (Exception e) when (e is Win32Exception or InvalidOperationException or IOException or UnauthorizedAccessException)
+                {
+                    Warn(e.Message);
+                }
+            }, CancellationToken.None, TaskContinuationOptions.None, TaskScheduler.Default);
+        }
+    }
+
+    private void SendConfigCommand(string command) => Queue(() =>
+    {
+        if (_process is { } process) Bang(process, command, attempts: 8);
+    });
+
+    private void EnsureRunning(string? activate = null)
+    {
+        if (_process is not { HasExited: false } && Launch()) return;
+        if (_process is not { } process) return;
+        Bang(process, "!RefreshApp", attempts: 8);
+        if (activate is not null) Bang(process, $"!ActivateConfig \"{activate}\" \"Widget.ini\"");
+    }
+
     private bool Launch()
     {
         if (!File.Exists(_rainmeterExe)) return false;
-        _quitting = false;
+        // An Exited event can arrive after a new widget already asked for a replacement.
+        _process?.Dispose();
+        _process = null;
         // Ours may still run from before (the app was ended without quitting it, or crashed). Never start a second:
         // Rainmeter 5 started again with the same settings opens its Manage window, sends !Manage to the first
         // Rainmeter it finds (maybe the person's own) and quits, which looked like a crash and so came back every minute.
         if (Running() is { } running)
         {
             Adopt(running);
-            Bang("!RefreshApp");
             return false;
         }
         // The settings path as the first argument: its own Rainmeter.ini, and with it its own single-instance mutex
         // (Rainmeter + MD5 of the path), so it runs beside a Rainmeter the person may have (§7).
-        var process = Process.Start(new ProcessStartInfo(_rainmeterExe, $"\"{IniPath}\"") { UseShellExecute = false });
+        var process = StartProcess(new ProcessStartInfo(_rainmeterExe, $"\"{IniPath}\"") { UseShellExecute = false });
         if (process is null) return false;
         Adopt(process);
         // Our Rainmeter claims .rmskin at start (Rainmeter::EnsureSkinInstallerAssociation, settings outside its folder)
@@ -317,17 +346,19 @@ public sealed partial class WidgetHost : IDisposable
 
     private void Adopt(Process process)
     {
-        process.EnableRaisingEvents = true;
-        process.Exited += (_, _) => OnExited(process);
         _process = process;
         _started = DateTime.UtcNow;
+        var generation = Volatile.Read(ref _generation);
+        process.Exited += (_, _) => Queue(() => OnExited(process, generation), generation);
+        process.EnableRaisingEvents = true;
     }
 
     /// <summary>The Rainmeter running from our folder in this session, if any (a Rainmeter installed elsewhere is
     /// the person's own and never ours).</summary>
     private Process? Running()
     {
-        var session = Process.GetCurrentProcess().SessionId;
+        using var current = Process.GetCurrentProcess();
+        var session = current.SessionId;
         Process? found = null;
         foreach (var process in Process.GetProcessesByName("Rainmeter"))
         {
@@ -356,47 +387,70 @@ public sealed partial class WidgetHost : IDisposable
         }
     }
 
-    private void OnExited(Process process)
+    private void OnExited(Process process, int generation)
     {
-        if (_quitting || !ReferenceEquals(process, _process)) return;
+        if (!ReferenceEquals(process, _process)) return;
+        _process = null;
+        process.Dispose();
         // A run of a minute or more resets the count: only crashes in a row back off.
         if (DateTime.UtcNow - _started > TimeSpan.FromMinutes(1)) _crashes = 0;
         // A crash: back off 2, 4, 8… seconds, at most a minute, and give up after ten in a row. Launch adopts a
         // Rainmeter of ours that is somehow running instead of starting another.
         if (++_crashes > 10) return;
         var delay = TimeSpan.FromSeconds(Math.Min(60, Math.Pow(2, _crashes)));
-        _ = Task.Delay(delay).ContinueWith(_ => { if (!_quitting && Widgets.Count > 0) Launch(); }, TaskScheduler.Default);
+        _ = Task.Delay(delay).ContinueWith(_ => Queue(() =>
+        {
+            if (_process is null && _hasWidgets) EnsureRunning();
+        }, generation), TaskScheduler.Default);
     }
 
     private void Quit()
     {
-        _quitting = true;
-        if (_process is not { HasExited: false } process) return;
-        _process = null;
+        Task stopped;
+        lock (_workLock)
+        {
+            _generation++;
+            stopped = Queue(() =>
+            {
+                var process = _process;
+                _process = null;
+                if (process is not null) StopProcess(process);
+            });
+        }
+        if (!stopped.Wait(TimeSpan.FromSeconds(4))) Warn("Private helper cleanup exceeded four seconds.");
+    }
+
+    private static void StopProcess(Process process)
+    {
         try
         {
-            Bang(process, "!Quit");
-            if (!process.WaitForExit(3000)) process.Kill();
+            if (process.HasExited) return;
+            Bang(process, "!Quit", attempts: 1);
+            if (!process.WaitForExit(2000)) process.Kill();
         }
-        // It went on its own in the meantime, or isn't ours to end.
-        catch (Exception e) when (e is InvalidOperationException or System.ComponentModel.Win32Exception) { }
+        catch (Exception e) when (e is InvalidOperationException or Win32Exception) { }
+        finally { process.Dispose(); }
     }
 
     /// <summary>Sends a bang to our Rainmeter: WM_COPYDATA with dwData 1 and the UTF-16 command, to the
     /// "Rainmeter control window" its process owns. Not <c>Rainmeter.exe !Bang</c>, which goes to the first one found.</summary>
-    public bool Bang(string command) => _process is { } process && Bang(process, command);
+    public bool Bang(string command)
+    {
+        try { return _process is { } process && Bang(process, command); }
+        catch (InvalidOperationException) { return false; } // The private process exited during a widget write.
+    }
 
-    private static bool Bang(Process process, string command)
+    private static bool Bang(Process process, string command, int attempts = 1)
     {
         if (process.HasExited) return false;
-        var window = ControlWindow(process.Id);
+        var window = ControlWindow(process.Id, attempts);
         if (window == 0) return false;
         var text = Marshal.StringToHGlobalUni(command);
         try
         {
             var data = new CopyData { dwData = 1, cbData = (command.Length + 1) * 2, lpData = text };
-            SendMessage(window, WmCopyData, 0, ref data);
-            return true;
+            const uint block = 1, abortIfHung = 2, errorOnExit = 0x20;
+            return SendMessageTimeout(window, WmCopyData, 0, ref data, block | abortIfHung | errorOnExit, 500, out _) != 0;
         }
         finally
         {
@@ -405,10 +459,10 @@ public sealed partial class WidgetHost : IDisposable
     }
 
     /// <summary>The control window of the Rainmeter with this process id (class and title from Rainmeter.h).</summary>
-    private static nint ControlWindow(int processId)
+    private static nint ControlWindow(int processId, int attempts)
     {
         nint found = 0;
-        for (var attempt = 0; attempt < 20 && found == 0; attempt++)
+        for (var attempt = 0; attempt < attempts && found == 0; attempt++)
         {
             nint after = 0;
             while ((after = FindWindowEx(0, after, "DummyRainWClass", "Rainmeter control window")) != 0)
@@ -416,7 +470,7 @@ public sealed partial class WidgetHost : IDisposable
                 GetWindowThreadProcessId(after, out var pid);
                 if (pid == processId) { found = after; break; }
             }
-            if (found == 0) Thread.Sleep(100); // just started: its window comes up in a moment
+            if (found == 0 && attempt + 1 < attempts) Thread.Sleep(100); // just started: its window comes up in a moment
         }
         return found;
     }
@@ -460,6 +514,6 @@ public sealed partial class WidgetHost : IDisposable
     [return: MarshalAs(UnmanagedType.Bool)]
     private static partial bool CloseHandle(nint handle);
 
-    [LibraryImport("user32.dll", EntryPoint = "SendMessageW")]
-    private static partial nint SendMessage(nint window, int message, nint wParam, ref CopyData lParam);
+    [LibraryImport("user32.dll", EntryPoint = "SendMessageTimeoutW")]
+    private static partial nint SendMessageTimeout(nint window, int message, nint wParam, ref CopyData lParam, uint flags, uint timeout, out nuint result);
 }

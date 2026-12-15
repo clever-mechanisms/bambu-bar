@@ -204,6 +204,8 @@ public sealed class CameraWindow : Window
             Topmost = on;
             _settings.Set(OnTopKey, on);
         });
+        ApplyTheme();
+        AppTheme.Changed += ApplyTheme;
         Content = _view;
         Retitle();
         if (!RestoreFrame())
@@ -236,10 +238,13 @@ public sealed class CameraWindow : Window
         {
             session.PropertyChanged -= OnSessionChanged;
             session.Camera.PropertyChanged -= OnFeedChanged;
+            AppTheme.Changed -= ApplyTheme;
             _view.Release();
             if (Windows.TryGetValue(session.Id, out var open) && ReferenceEquals(open, this)) Windows.Remove(session.Id);
         };
     }
+
+    private void ApplyTheme() => Resources = ThemeResources.Create(AppTheme.Current);
 
     private void Present()
     {

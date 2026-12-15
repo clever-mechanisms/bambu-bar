@@ -30,6 +30,7 @@
   </PropertyGroup>
 
   <ItemGroup>
+    <InternalsVisibleTo Include="BambuBar.Core.Tests" />
     <ProjectReference Include="..\BambuBar.Core\BambuBar.Core.csproj" />
   </ItemGroup>
 

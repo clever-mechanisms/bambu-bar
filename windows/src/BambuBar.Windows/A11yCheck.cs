@@ -12,6 +12,8 @@ using System.Windows.Interop;
 using System.Windows.Media;
 using System.Windows.Threading;
 using BambuBar.AppWindow;
+using BambuBar.CameraViews;
+using BambuBar.Core.Camera;
 using BambuBar.Core;
 using BambuBar.Core.App;
 using BambuBar.Core.Model;
@@ -140,9 +142,67 @@ public static class A11yCheck
             await Until(() => store.Sessions.Count > 1 && store.Sessions.All(s => s.Status is not null), TimeSpan.FromSeconds(10));
             if (store.Sessions.Count < 2) Problem("app", "the demo fleet didn't start");
 
+            await CameraActionsAsync();
             await PanelAsync(store, settings);
             await WindowAsync(store, settings);
             store.Stop();
+        }
+
+        private async Task CameraActionsAsync()
+        {
+            const string scene = "camera-actions";
+            var online = new CameraSituation { ShowsCamera = true, IsOnline = true, Transport = CameraTransport.Jpeg, AccessCode = "fixture" };
+            var jpeg = Snapshot.PrinterJpeg(320, 180);
+            int attempt = 0;
+            using var feed = new CameraFeed(() => online, new CameraServices
+            {
+                Client = _ => ++attempt switch
+                {
+                    1 => new Snapshot.StillCamera(jpeg, (320, 180), null),
+                    2 => new Snapshot.StillCamera(null, default, null),
+                    3 => new Snapshot.StillCamera(null, default, new CameraFailure.Closed()),
+                    _ => new Snapshot.StillCamera(null, default, new CameraFailure.Unauthorized()),
+                },
+            });
+            var player = new CameraPlayer(compact: true, cornerRadius: 4);
+            var window = new Window { Content = player, Width = 340, Height = 220, Title = "Camera controls" };
+            window.Resources.MergedDictionaries.Add(ThemeResources.Create(AppTheme.Current));
+            player.Show(feed, "P1S");
+            ChromeButton? Action(string name) => Find<ChromeButton>(player, b => b.IsVisible &&
+                UIElementAutomationPeer.CreatePeerForElement(b)?.GetName() == name);
+            window.Show();
+            try
+            {
+                await Until(() => feed.State is CameraFeed.FeedState.Live, TimeSpan.FromSeconds(8));
+                if (Action("Reconnect") is not { ActualHeight: >= 24 } live || Action("Try Again") is not null)
+                {
+                    Problem(scene, $"Live player lacks a named 24 px Reconnect action ({feed.State})");
+                    return;
+                }
+                Keyboard.Focus(live);
+                await PressAsync(Key.Enter, player);
+                if (feed.State is not CameraFeed.FeedState.Connecting || Action("Reconnect") is not null ||
+                    Action("Try Again") is not { IsKeyboardFocused: true })
+                    Problem(scene, "Reconnect did not transfer focus to Try Again while connecting");
+                await PressAsync(Key.Enter, player);
+                await Settle();
+                if (feed.State is not CameraFeed.FeedState.Failed { Retrying: true } || Action("Try Again") is not { } retry || Action("Reconnect") is not null)
+                    Problem(scene, "retrying player lacks its retry action");
+                else
+                {
+                    Keyboard.Focus(retry);
+                    await PressAsync(Key.Enter, player);
+                    await Settle();
+                    if (feed.State is not CameraFeed.FeedState.Failed { Retrying: false } || Action("Try Again") is null)
+                        Problem(scene, "permanent failure lacks its manual retry action");
+                }
+                online = online with { IsOnline = false };
+                feed.Update();
+                if (Action("Try Again") is not null || Action("Reconnect") is not null)
+                    Problem(scene, "unavailable camera exposes a retry action");
+                _report.AppendLine("camera-actions: checked Live, Connecting, retrying, permanent failure and Unavailable, UI Automation names, height and keyboard focus");
+            }
+            finally { window.Close(); }
         }
 
         // MARK: Panel

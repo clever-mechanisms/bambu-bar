@@ -72,6 +72,7 @@ public sealed class CameraPlayer : Border, ICameraViewer
     private readonly Image _image;
     private readonly Grid _overlay;
     private readonly ChromeButton _reconnect;
+    private readonly ChromeButton _tryAgain;
     private readonly Stack _message;
     private readonly RectangleGeometry _clip = new();
     private CameraFeed? _source;
@@ -114,14 +115,12 @@ public sealed class CameraPlayer : Border, ICameraViewer
         _message = new Stack { Spacing = compact ? 6 : 9, VerticalAlignment = VerticalAlignment.Center, HorizontalAlignment = HorizontalAlignment.Center, MaxWidth = 420 };
         _message.Margin = new Thickness(compact ? 12 : 20);
         _overlay = new Grid { Background = new SolidColorBrush(Color.FromArgb(0x8C, 0, 0, 0)), Children = { _message } };
-        _reconnect = new ChromeButton
-        {
-            Look = ButtonLook.Tinted(Colors.Black, 0.65, 0.8, 0.9), Foreground = Brushes.White,
-            Content = Loc.T("Reconnect"), Margin = new Thickness(6), Padding = new Thickness(8, 2, 8, 2),
-            HorizontalAlignment = HorizontalAlignment.Right, VerticalAlignment = VerticalAlignment.Top,
-            Visibility = Visibility.Collapsed,
-        };
-        _reconnect.Click += (_, _) => _feed?.TryAgain();
+        _reconnect = CameraAction(Loc.T("Reconnect"));
+        _reconnect.Margin = new Thickness(compact ? 4 : 7);
+        _reconnect.HorizontalAlignment = HorizontalAlignment.Right;
+        _reconnect.VerticalAlignment = VerticalAlignment.Top;
+        _reconnect.Visibility = Visibility.Collapsed;
+        _tryAgain = CameraAction(Loc.T("Try Again"));
         Child = new Grid { Children = { _image, _overlay, _reconnect } };
         SizeChanged += (_, _) =>
         {
@@ -132,6 +131,26 @@ public sealed class CameraPlayer : Border, ICameraViewer
         Loaded += (_, _) => OnLoaded();
         Unloaded += (_, _) => OnUnloaded();
         lock (Players) Players.Add(new WeakReference<CameraPlayer>(this));
+    }
+
+    private ChromeButton CameraAction(string name)
+    {
+        var button = new ChromeButton
+        {
+            Content = name, MinHeight = 24, FontSize = _compact ? 11.5 : 12.5,
+            Padding = new Thickness(_compact ? 6 : 9, 2, _compact ? 6 : 9, 2),
+            HorizontalAlignment = HorizontalAlignment.Center,
+            Look = new ButtonLook(ThemeKeys.FlyoutFill, ThemeKeys.CameraHover, ThemeKeys.CameraPressed, ThemeKeys.TextSecondary),
+        };
+        AutomationProperties.SetName(button, name);
+        button.Click += (_, _) =>
+        {
+            var focused = button.IsKeyboardFocused;
+            _feed?.TryAgain();
+            // Stop briefly passes through Idle. Restore focus after the replacement action is visible.
+            if (focused && _tryAgain.IsVisible) _tryAgain.Focus();
+        };
+        return button;
     }
 
     /// <summary>A group named "&lt;printer&gt; camera", its message and Try Again inside (the Mac's
@@ -282,11 +301,14 @@ public sealed class CameraPlayer : Border, ICameraViewer
         var key = state.ToString();
         if (key == _overlayKey) return;
         _overlayKey = key;
+        var focused = IsKeyboardFocusWithin;
         _reconnect.Visibility = state is State.Live ? Visibility.Visible : Visibility.Collapsed;
         switch (state)
         {
             case State.Live:
                 _overlay.Visibility = Visibility.Collapsed;
+                AutomationProperties.SetHelpText(this, "");
+                if (focused) _reconnect.Focus();
                 return;
             case State.Unavailable u:
                 Message(Icons.Camera, u.Reason, busy: false, retry: false);
@@ -299,6 +321,7 @@ public sealed class CameraPlayer : Border, ICameraViewer
                 break;
         }
         _overlay.Visibility = Visibility.Visible;
+        if (focused && _tryAgain.IsVisible) _tryAgain.Focus();
     }
 
     private void Message(string? glyph, string text, bool busy, bool retry)
@@ -321,14 +344,7 @@ public sealed class CameraPlayer : Border, ICameraViewer
         _message.Children.Add(label);
         if (retry)
         {
-            var button = new ChromeButton
-            {
-                Look = ButtonLook.Tinted(Colors.White, 0.16, 0.24, 0.32), Foreground = Brushes.White, HorizontalAlignment = HorizontalAlignment.Center,
-                Content = new TextBlock { Text = Loc.T("Try Again"), FontSize = _compact ? 11.5 : 12.5 }, Padding = new Thickness(12, 3, 12, 4),
-            };
-            AutomationProperties.SetName(button, Loc.T("Try Again"));
-            button.Click += (_, _) => _feed?.TryAgain();
-            _message.Children.Add(button);
+            _message.Children.Add(_tryAgain);
         }
         AutomationProperties.SetHelpText(this, text);
     }

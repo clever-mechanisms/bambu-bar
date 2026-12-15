@@ -158,7 +158,9 @@ public sealed class PrinterModelView : Grid
 
     internal static void CloseViewports()
     {
-        foreach (var reference in Views.ToArray())
+        WeakReference<PrinterModelView>[] snapshot;
+        lock (Views) snapshot = Views.ToArray();
+        foreach (var reference in snapshot)
             if (reference.TryGetTarget(out var view) && view._viewport is not null)
                 Platform.CrashLog.Step("releasing a 3D viewport", view.DropViewport);
     }

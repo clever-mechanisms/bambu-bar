@@ -215,7 +215,7 @@ public sealed class CameraFeed : Observable, IDisposable
     {
         Stop();
         _attempt = 0;
-        if (!_disposed && Wanted) Connect();
+        if (!_disposed && Wanted) ConnectAfterStop();
     }
 
     /// <summary>Reconnects if running, e.g. after the printer moved to a new address.</summary>
@@ -223,7 +223,24 @@ public sealed class CameraFeed : Observable, IDisposable
     {
         if (_client is null && _retry is null) return;
         Stop();
-        Connect();
+        if (Wanted) ConnectAfterStop();
+    }
+
+    private void ConnectAfterStop()
+    {
+        if (_stopping.All(task => task.IsCompleted))
+        {
+            Connect();
+            return;
+        }
+        // Give single-viewer cameras a chance to release their previous session. Another retry or
+        // a closed view can cancel this timer just like a backoff, without blocking the dispatcher.
+        _retry = _scheduler.After(TimeSpan.FromMilliseconds(400), () =>
+        {
+            _retry = null;
+            if (Wanted) Connect(); else Stop();
+        });
+        State = new FeedState.Connecting();
     }
 
     public void Stop()
@@ -265,13 +282,21 @@ public sealed class CameraFeed : Observable, IDisposable
             feed.Dispose();
             stopping.Add(feed.WhenStopped);
         }
-        Task.WhenAll(stopping).WaitAsync(timeout).GetAwaiter().GetResult();
+        try { Task.WhenAll(stopping).WaitAsync(timeout).GetAwaiter().GetResult(); }
+        catch (TimeoutException) { System.Diagnostics.Trace.TraceWarning("Camera workers are still stopping after {0}.", timeout); }
     }
 
     private void Track(Task completion)
     {
-        _stopping.RemoveAll(t => t.IsCompletedSuccessfully);
-        if (!completion.IsCompletedSuccessfully) _stopping.Add(completion);
+        _stopping.RemoveAll(t => t.IsCompleted);
+        if (!completion.IsCompletedSuccessfully) _stopping.Add(ObserveStop(completion));
+    }
+
+    private static async Task ObserveStop(Task completion)
+    {
+        try { await completion.ConfigureAwait(false); }
+        catch (OperationCanceledException) { }
+        catch (Exception e) { System.Diagnostics.Trace.TraceWarning("Stopping camera worker: {0}", e); }
     }
 
     private void StopClient()

@@ -502,33 +502,49 @@ public class CameraFeedTests
             Assert.True(Decoder.Disposed);
             order.Add("views");
         }, () => order.Add("device"), () => order.Add("printers"), () => order.Add("tray"),
-            () => order.Add("widgets"), (phase, release) =>
-            {
-                try { release(); }
-                catch (IOException) when (failingCamera && phase == "camera streams") { order.Add("logged"); }
-            });
-        string[] expected = ["views", "device", "printers", "tray", "widgets"];
-        Assert.Equal(failingCamera ? ["logged", .. expected] : expected, order);
+            () => order.Add("widgets"), (_, release) => release());
+        Assert.Equal(["views", "device", "printers", "tray", "widgets"], order);
     }
 
     [Fact]
-    public void ShutdownStopsFeedBeforeWaitingAndBoundsAStuckWorker()
+    public async Task ShutdownStopsFeedBeforeWaitingAndBoundsAStuckWorker()
     {
         Watch();
         Current.Send(Video(0, keyframe: true));
         var stopped = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         Current.Completion = stopped.Task;
-        Assert.Throws<TimeoutException>(() => CameraFeed.CloseAll([_feed], TimeSpan.Zero));
+        CameraFeed.CloseAll([_feed], TimeSpan.Zero);
         Assert.True(Current.Stopped);
         Assert.True(Decoder.Disposed);
         stopped.SetResult();
-        Assert.True(_feed.WhenStopped.IsCompletedSuccessfully);
+        await _feed.WhenStopped.WaitAsync(TimeSpan.FromSeconds(1), TestContext.Current.CancellationToken);
         _clock.Advance(60);
         _feed.ViewersChanged();
         _feed.Update();
         _feed.TryAgain();
         Assert.Single(_clients);
         Assert.Empty(_clock.Pending);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void ManualReplacementGivesTheOldTransportTimeToClose(bool restart)
+    {
+        Watch();
+        var stopped = new TaskCompletionSource();
+        Current.Completion = stopped.Task;
+        if (restart) _feed.Restart(); else _feed.TryAgain();
+        _feed.ViewersChanged();
+        Assert.Single(_clients);
+        Assert.IsType<State.Connecting>(_feed.State);
+        _clock.Advance(0.39);
+        Assert.Single(_clients);
+        _clock.Advance(0.02);
+        Assert.Equal(2, _clients.Count);
+        stopped.SetException(new IOException("old transport failed during close"));
+        CameraFeed.CloseAll([_feed], TimeSpan.FromSeconds(1));
+        Assert.True(_feed.WhenStopped.IsCompletedSuccessfully);
     }
 
     [Fact]

@@ -32,6 +32,9 @@ public static class ThemeKeys
     public const string ControlHover = "Bb.Control.Hover";
     public const string ControlPressed = "Bb.Control.Pressed";
     public const string ControlStroke = "Bb.Control.Stroke";
+    // Opaque interaction states over video, where translucent control fills would reveal the footage.
+    public const string CameraHover = "Bb.Camera.Hover";
+    public const string CameraPressed = "Bb.Camera.Pressed";
     /// <summary>Selected toggles (the all-printers switch).</summary>
     public const string ControlSelected = "Bb.Control.Selected";
     /// <summary>Progress and fan tracks (the Mac's primary at 9 %).</summary>

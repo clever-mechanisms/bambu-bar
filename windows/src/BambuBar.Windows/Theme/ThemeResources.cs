@@ -45,6 +45,8 @@ public static class ThemeResources
                 Put(ThemeKeys.SubtleHover, C(0x09000000));
                 Put(ThemeKeys.SubtlePressed, C(0x06000000));
                 Put(ThemeKeys.ControlFill, C(0xB3FFFFFF));
+                Put(ThemeKeys.CameraHover, C(0xFFE9E9E9));
+                Put(ThemeKeys.CameraPressed, C(0xFFD8D8D8));
                 Put(ThemeKeys.ControlHover, C(0x80F9F9F9));
                 Put(ThemeKeys.ControlPressed, C(0x4DF9F9F9));
                 Put(ThemeKeys.ControlStroke, C(0x17000000));
@@ -74,6 +76,8 @@ public static class ThemeResources
                 Put(ThemeKeys.SubtleHover, C(0x0FFFFFFF));
                 Put(ThemeKeys.SubtlePressed, C(0x0AFFFFFF));
                 Put(ThemeKeys.ControlFill, C(0x0FFFFFFF));
+                Put(ThemeKeys.CameraHover, C(0xFF404040));
+                Put(ThemeKeys.CameraPressed, C(0xFF505050));
                 Put(ThemeKeys.ControlHover, C(0x15FFFFFF));
                 Put(ThemeKeys.ControlPressed, C(0x08FFFFFF));
                 Put(ThemeKeys.ControlStroke, C(0x12FFFFFF));
@@ -102,6 +106,8 @@ public static class ThemeResources
                 Put(ThemeKeys.SubtleHover, SystemColors.WindowColor);
                 Put(ThemeKeys.SubtlePressed, SystemColors.WindowColor);
                 Put(ThemeKeys.ControlFill, SystemColors.WindowColor);
+                Put(ThemeKeys.CameraHover, SystemColors.WindowColor);
+                Put(ThemeKeys.CameraPressed, SystemColors.WindowColor);
                 Put(ThemeKeys.ControlHover, SystemColors.WindowColor);
                 Put(ThemeKeys.ControlPressed, SystemColors.WindowColor);
                 Put(ThemeKeys.ControlStroke, SystemColors.WindowTextColor);

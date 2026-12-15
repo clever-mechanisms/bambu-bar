@@ -83,7 +83,9 @@ internal sealed class RtspCameraClient : ICameraClient
             if (_finished) return;
             if (_playing)
             {
-                if (Environment.TickCount64 - _lastFrame > 10_000) Finish(new CameraFailure.TimedOut());
+                // A viewer may join mid-GOP and must wait for an IDR before any frame is usable.
+                var deadline = _frames == 0 ? 15_000 : 10_000;
+                if (Environment.TickCount64 - _lastFrame >= deadline) Finish(new CameraFailure.TimedOut());
             }
             else if (Environment.TickCount64 - _openedAt > 20_000)
             {

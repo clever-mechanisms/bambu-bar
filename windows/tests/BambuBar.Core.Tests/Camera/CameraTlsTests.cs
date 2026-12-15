@@ -135,6 +135,78 @@ public class CameraTlsTests
     }
 
     [Fact]
+    public async Task HeaderOnlyRtpCannotKeepAnRtspSessionAlive()
+    {
+        var token = TestContext.Current.CancellationToken;
+        var firstPlay = new TaskCompletionSource<long>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var nextPlay = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var timedOut = new TaskCompletionSource<long>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var packets = 0;
+        await using var server = new LoopbackTlsServer(Serial, async (tls, stop) =>
+        {
+            using var reader = new StreamReader(tls, System.Text.Encoding.ASCII, leaveOpen: true);
+            for (int cseq = 1; cseq <= 3; cseq++)
+            {
+                var request = await reader.ReadLineAsync(stop);
+                if (request is null) return;
+                while (await reader.ReadLineAsync(stop) is { Length: > 0 }) { }
+                var describe = request.StartsWith("DESCRIBE ", StringComparison.Ordinal);
+                var body = describe ? "v=0\r\nm=video 0 RTP/AVP 96\r\na=rtpmap:96 H264/90000\r\na=control:track1\r\n" : "";
+                var response = $"RTSP/1.0 200 OK\r\nCSeq: {cseq}\r\nSession: test\r\nContent-Length: {body.Length}\r\n\r\n{body}";
+                await tls.WriteAsync(System.Text.Encoding.ASCII.GetBytes(response), stop);
+                if (!request.StartsWith("PLAY ", StringComparison.Ordinal)) continue;
+                if (!firstPlay.TrySetResult(Environment.TickCount64)) nextPlay.TrySetResult();
+            }
+            // Interleaved channel 0, RTP v2, payload type 96. Alternate an empty packet and
+            // a non-IDR slice: bytes keep arriving but neither can produce the first picture.
+            byte[] empty = [36, 0, 0, 12, 0x80, 0xe0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+            byte[] slice = [.. empty, 0x41, 0x80];
+            slice[3] = 14;
+            for (ushort seq = 0; ; seq++)
+            {
+                var packet = seq % 2 == 0 ? empty : slice;
+                BinaryPrimitives.WriteUInt16BigEndian(packet.AsSpan(6), seq);
+                BinaryPrimitives.WriteUInt32BigEndian(packet.AsSpan(8), (uint)seq * 3000);
+                await tls.WriteAsync(packet, stop);
+                Interlocked.Increment(ref packets);
+                await Task.Delay(150, stop);
+            }
+        });
+        using var context = new SerialContext();
+        var viewer = new Viewer();
+        var feed = context.Invoke(() =>
+        {
+            var feed = new CameraFeed(() => new CameraSituation
+            {
+                Host = "127.0.0.1", Serial = Serial, AccessCode = "12345678", Transport = CameraTransport.Rtsps,
+                ShowsCamera = true, IsOnline = true,
+            }, new CameraServices { DecoderProblem = () => null, Client = c => CameraClient.Create(c with { Port = server.Port }) });
+            feed.PropertyChanged += (_, _) =>
+            {
+                if (feed.State is CameraFeed.FeedState.Failed { Retrying: true } failed && failed.Reason == new CameraFailure.TimedOut().Message)
+                    timedOut.TrySetResult(Environment.TickCount64);
+            };
+            feed.Attach(viewer);
+            return feed;
+        });
+        try
+        {
+            var start = await firstPlay.Task.WaitAsync(TimeSpan.FromSeconds(5), token);
+            var end = await timedOut.Task.WaitAsync(TimeSpan.FromSeconds(20), token);
+            Assert.True(end - start >= 14_900, $"Timed out after {end - start} ms");
+            Assert.True(Volatile.Read(ref packets) >= 50);
+            await nextPlay.Task.WaitAsync(TimeSpan.FromSeconds(5), token);
+            Assert.Equal(2, server.Handshakes);
+        }
+        finally
+        {
+            context.Send(_ => feed.Dispose(), null);
+            await feed.WhenStopped.WaitAsync(TimeSpan.FromSeconds(3), token);
+        }
+        GC.KeepAlive(viewer);
+    }
+
+    [Fact]
     public async Task NothingListeningIsUnreachable()
     {
         using var probe = new System.Net.Sockets.Socket(System.Net.Sockets.SocketType.Stream, System.Net.Sockets.ProtocolType.Tcp);

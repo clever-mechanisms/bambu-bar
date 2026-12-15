@@ -60,6 +60,9 @@ internal sealed class PrinterPage(WindowContext ctx) : Page(ctx)
 
         _job = new JobSection(_panel, HeroScale);
         _hero = new Border { Child = _job.Root, LayoutTransform = new ScaleTransform(HeroScale, HeroScale) };
+        // The window's Display text is snapped to pixels at its unscaled size, so the scale above would stretch it
+        // blurry; Ideal lays the glyphs out at the size they're shown at.
+        TextOptions.SetTextFormattingMode(_hero, TextFormattingMode.Ideal);
 
         _controls = new ControlsSection(_panel);
         _controlsHost = new Border { Child = _controls.Root, MaxWidth = 520, HorizontalAlignment = HorizontalAlignment.Left };

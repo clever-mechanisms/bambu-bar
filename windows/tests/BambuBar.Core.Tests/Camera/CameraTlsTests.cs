@@ -1,4 +1,7 @@
+using System.Buffers.Binary;
+using BambuBar.Core.App;
 using BambuBar.Core.Camera;
+using BambuBar.Core.Camera.Decoding;
 using BambuBar.Core.Protocol;
 
 namespace BambuBar.Core.Tests.Camera;
@@ -25,6 +28,7 @@ public class CameraTlsTests
             .WaitAsync(TimeSpan.FromSeconds(15), TestContext.Current.CancellationToken);
         client.OnEvent = null;
         client.Stop();
+        await client.Completion.WaitAsync(TimeSpan.FromSeconds(3), TestContext.Current.CancellationToken);
         return first == done.Task ? await done.Task : null;
     }
 
@@ -75,6 +79,59 @@ public class CameraTlsTests
             while (await tls.ReadAsync(buffer, token) > 0) request.TrySetResult();
         });
         Assert.Null(await RunAsync(server.Port, transport, until: request.Task));
+    }
+
+    private sealed class Viewer : ICameraViewer
+    {
+        public bool IsOnScreen => true;
+    }
+
+    [Fact]
+    public async Task SilentJpegConnectionIsClosedAndTheNextConnectionShowsAPicture()
+    {
+        Assert.SkipUnless(FFmpeg.Status.IsAvailable, FFmpegStatus.Message);
+        var token = TestContext.Current.CancellationToken;
+        var jpeg = File.ReadAllBytes(AnnexBStream.Fixture("frame-720p.jpg"));
+        var header = new byte[16];
+        BinaryPrimitives.WriteInt32LittleEndian(header, jpeg.Length);
+        using var socketsClosed = new SemaphoreSlim(0);
+        await using var server = new LoopbackTlsServer(Serial, async (tls, stop) =>
+        {
+            await tls.ReadExactlyAsync(new byte[80], stop);
+            await tls.WriteAsync(header, stop);
+            await tls.WriteAsync(jpeg, stop);
+            try { while (await tls.ReadAsync(new byte[1], stop) != 0) { } }
+            finally { socketsClosed.Release(); }
+        });
+
+        using var context = new SerialContext();
+        using var pictures = new SemaphoreSlim(0);
+        var viewer = new Viewer();
+        var feed = context.Invoke(() =>
+        {
+            var feed = new CameraFeed(() => new CameraSituation
+            {
+                Host = "127.0.0.1", Serial = Serial, AccessCode = "12345678",
+                Transport = CameraTransport.Jpeg, IsOnline = true, ShowsCamera = true,
+            }, new CameraServices { Client = c => CameraClient.Create(c with { Port = server.Port }) });
+            feed.FrameChanged += () => { if (feed.Frame is not null) pictures.Release(); };
+            feed.Attach(viewer);
+            return feed;
+        });
+        try
+        {
+            Assert.True(await pictures.WaitAsync(TimeSpan.FromSeconds(5), token));
+            Assert.True(await socketsClosed.WaitAsync(TimeSpan.FromSeconds(20), token));
+            Assert.True(await pictures.WaitAsync(TimeSpan.FromSeconds(5), token));
+            Assert.Equal(2, server.Handshakes);
+        }
+        finally
+        {
+            context.Send(_ => feed.Dispose(), null);
+            await feed.WhenStopped.WaitAsync(TimeSpan.FromSeconds(3), token);
+        }
+        Assert.True(await socketsClosed.WaitAsync(TimeSpan.FromSeconds(3), token));
+        GC.KeepAlive(viewer);
     }
 
     [Fact]

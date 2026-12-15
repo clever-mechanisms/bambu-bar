@@ -168,7 +168,7 @@ public sealed class PanelWindow : Window
             _priming = false;
             ShowActivated = activated;
             // A click that came in meanwhile opened it for real: leave it open.
-            if (!_shownByClick)
+            if (!_quitting && !_shownByClick)
             {
                 _view.AllowCamera = false;
                 _view.IsLive = false;

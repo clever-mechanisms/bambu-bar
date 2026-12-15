@@ -8,6 +8,8 @@ namespace BambuBar.Core.Camera.Decoding;
 /// </summary>
 public interface ICameraPipeline : IDisposable
 {
+    Task Completion => Task.CompletedTask;
+
     /// <summary>The next access unit of the stream, to decode and show.</summary>
     void Decode(VideoFrame frame);
 
@@ -46,6 +48,7 @@ public sealed class DecodePipeline : ICameraPipeline
         public sealed record Reset : Work;
     }
 
+    public Task Completion { get; }
     private readonly Func<ICameraDecoder> _makeDecoder;
     private readonly Action<CameraFrame> _onFrame;
     private readonly Action<string> _onError;
@@ -72,7 +75,7 @@ public sealed class DecodePipeline : ICameraPipeline
         _onFrame = onFrame;
         _onError = onError;
         _context = SynchronizationContext.Current;
-        _ = Task.Run(RunAsync);
+        Completion = Task.Run(RunAsync);
     }
 
     /// <summary>The real thing: FFmpeg.</summary>

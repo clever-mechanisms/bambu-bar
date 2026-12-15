@@ -71,6 +71,7 @@ public sealed class CameraPlayer : Border, ICameraViewer
     private readonly bool _compact;
     private readonly Image _image;
     private readonly Grid _overlay;
+    private readonly ChromeButton _reconnect;
     private readonly Stack _message;
     private readonly RectangleGeometry _clip = new();
     private CameraFeed? _source;
@@ -113,7 +114,15 @@ public sealed class CameraPlayer : Border, ICameraViewer
         _message = new Stack { Spacing = compact ? 6 : 9, VerticalAlignment = VerticalAlignment.Center, HorizontalAlignment = HorizontalAlignment.Center, MaxWidth = 420 };
         _message.Margin = new Thickness(compact ? 12 : 20);
         _overlay = new Grid { Background = new SolidColorBrush(Color.FromArgb(0x8C, 0, 0, 0)), Children = { _message } };
-        Child = new Grid { Children = { _image, _overlay } };
+        _reconnect = new ChromeButton
+        {
+            Look = ButtonLook.Tinted(Colors.Black, 0.65, 0.8, 0.9), Foreground = Brushes.White,
+            Content = Loc.T("Reconnect"), Margin = new Thickness(6), Padding = new Thickness(8, 2, 8, 2),
+            HorizontalAlignment = HorizontalAlignment.Right, VerticalAlignment = VerticalAlignment.Top,
+            Visibility = Visibility.Collapsed,
+        };
+        _reconnect.Click += (_, _) => _feed?.TryAgain();
+        Child = new Grid { Children = { _image, _overlay, _reconnect } };
         SizeChanged += (_, _) =>
         {
             _clip.Rect = new Rect(RenderSize);
@@ -273,6 +282,7 @@ public sealed class CameraPlayer : Border, ICameraViewer
         var key = state.ToString();
         if (key == _overlayKey) return;
         _overlayKey = key;
+        _reconnect.Visibility = state is State.Live ? Visibility.Visible : Visibility.Collapsed;
         switch (state)
         {
             case State.Live:
@@ -282,10 +292,10 @@ public sealed class CameraPlayer : Border, ICameraViewer
                 Message(Icons.Camera, u.Reason, busy: false, retry: false);
                 break;
             case State.Failed f:
-                Message(Icons.Warning, f.Reason, busy: f.Retrying, retry: !f.Retrying);
+                Message(Icons.Warning, f.Reason, busy: f.Retrying, retry: true);
                 break;
             default:
-                Message(null, Loc.T("Connecting to the camera…"), busy: true, retry: false);
+                Message(null, Loc.T("Connecting to the camera…"), busy: true, retry: state is State.Connecting);
                 break;
         }
         _overlay.Visibility = Visibility.Visible;

@@ -30,6 +30,7 @@ public sealed partial class WidgetHost : IDisposable
     private Process? _process;
     private int _crashes;
     private DateTime _started;
+    private readonly System.Windows.Threading.Dispatcher _dispatcher = System.Windows.Threading.Dispatcher.CurrentDispatcher;
     private bool _quitting;
     private volatile bool _hasWidgets;
 
@@ -317,10 +318,10 @@ public sealed partial class WidgetHost : IDisposable
 
     private void Adopt(Process process)
     {
-        process.EnableRaisingEvents = true;
-        process.Exited += (_, _) => OnExited(process);
         _process = process;
         _started = DateTime.UtcNow;
+        process.Exited += (_, _) => _dispatcher.BeginInvoke(() => OnExited(process));
+        process.EnableRaisingEvents = true;
     }
 
     /// <summary>The Rainmeter running from our folder in this session, if any (a Rainmeter installed elsewhere is
@@ -356,35 +357,43 @@ public sealed partial class WidgetHost : IDisposable
         }
     }
 
-    private void OnExited(Process process)
+    private async void OnExited(Process process)
     {
         if (_quitting || !ReferenceEquals(process, _process)) return;
+        _process = null;
+        process.Dispose();
         // A run of a minute or more resets the count: only crashes in a row back off.
         if (DateTime.UtcNow - _started > TimeSpan.FromMinutes(1)) _crashes = 0;
         // A crash: back off 2, 4, 8… seconds, at most a minute, and give up after ten in a row. Launch adopts a
         // Rainmeter of ours that is somehow running instead of starting another.
         if (++_crashes > 10) return;
         var delay = TimeSpan.FromSeconds(Math.Min(60, Math.Pow(2, _crashes)));
-        _ = Task.Delay(delay).ContinueWith(_ => { if (!_quitting && Widgets.Count > 0) Launch(); }, TaskScheduler.Default);
+        await Task.Delay(delay);
+        if (!_quitting && _process is null && Widgets.Count > 0) Launch();
     }
 
     private void Quit()
     {
         _quitting = true;
-        if (_process is not { HasExited: false } process) return;
+        if (_process is not { } process) return;
         _process = null;
         try
         {
+            if (process.HasExited) return;
             Bang(process, "!Quit");
             if (!process.WaitForExit(3000)) process.Kill();
         }
-        // It went on its own in the meantime, or isn't ours to end.
-        catch (Exception e) when (e is InvalidOperationException or System.ComponentModel.Win32Exception) { }
+        catch (Exception e) when (e is InvalidOperationException or Win32Exception) { }
+        finally { process.Dispose(); }
     }
 
     /// <summary>Sends a bang to our Rainmeter: WM_COPYDATA with dwData 1 and the UTF-16 command, to the
     /// "Rainmeter control window" its process owns. Not <c>Rainmeter.exe !Bang</c>, which goes to the first one found.</summary>
-    public bool Bang(string command) => _process is { } process && Bang(process, command);
+    public bool Bang(string command)
+    {
+        try { return _process is { } process && Bang(process, command); }
+        catch (InvalidOperationException) { return false; } // The private process exited during a widget write.
+    }
 
     private static bool Bang(Process process, string command)
     {
@@ -395,8 +404,8 @@ public sealed partial class WidgetHost : IDisposable
         try
         {
             var data = new CopyData { dwData = 1, cbData = (command.Length + 1) * 2, lpData = text };
-            SendMessage(window, WmCopyData, 0, ref data);
-            return true;
+            const uint block = 1, abortIfHung = 2, errorOnExit = 0x20;
+            return SendMessageTimeout(window, WmCopyData, 0, ref data, block | abortIfHung | errorOnExit, 500, out _) != 0;
         }
         finally
         {
@@ -460,6 +469,6 @@ public sealed partial class WidgetHost : IDisposable
     [return: MarshalAs(UnmanagedType.Bool)]
     private static partial bool CloseHandle(nint handle);
 
-    [LibraryImport("user32.dll", EntryPoint = "SendMessageW")]
-    private static partial nint SendMessage(nint window, int message, nint wParam, ref CopyData lParam);
+    [LibraryImport("user32.dll", EntryPoint = "SendMessageTimeoutW")]
+    private static partial nint SendMessageTimeout(nint window, int message, nint wParam, ref CopyData lParam, uint flags, uint timeout, out nuint result);
 }

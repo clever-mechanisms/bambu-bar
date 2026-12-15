@@ -14,6 +14,7 @@ public interface ICameraViewer
 /// <summary>Runs work after a delay on the feed's thread; disposing the result cancels it. Tests pass a fake clock.</summary>
 public interface ICameraScheduler
 {
+    TimeSpan Now => TimeSpan.FromMilliseconds(Environment.TickCount64);
     IDisposable After(TimeSpan delay, Action action);
 }
 
@@ -95,6 +96,13 @@ public sealed class CameraFeed : Observable, IDisposable
     /// <summary>Frames arrived while no viewer was on screen, so nothing decoded them.</summary>
     private bool _behind;
     private int _attempt;
+    private static readonly TimeSpan PictureTimeout = TimeSpan.FromSeconds(15);
+    private IDisposable? _pictureCheck;
+    private TimeSpan _lastPicture;
+    private bool _disposed;
+    private readonly List<Task> _stopping = [];
+    /// <summary>Completion of workers that were stopped on this feed's thread.</summary>
+    public Task WhenStopped => Task.WhenAll(_stopping);
     private IDisposable? _retry;
     private IDisposable? _idleStop;
 
@@ -157,7 +165,9 @@ public sealed class CameraFeed : Observable, IDisposable
     /// <summary>A viewer appeared or disappeared on screen, a print started or ended, or the setting changed.</summary>
     public void ViewersChanged()
     {
+        if (_disposed) return;
         var hasViewers = HasViewers;
+        if (!hasViewers) CancelPictureCheck();
         if (_behind && hasViewers) CatchUp();
         if (hasViewers || KeepsWarm)
         {
@@ -180,6 +190,7 @@ public sealed class CameraFeed : Observable, IDisposable
     /// <summary>Something the stream depends on changed (connection, Liveview setting, print state, a switch): reconsider.</summary>
     public void Update()
     {
+        if (_disposed) return;
         if (Availability() is { } reason)
         {
             if (_client is not null || _retry is not null) Stop();
@@ -204,7 +215,7 @@ public sealed class CameraFeed : Observable, IDisposable
     {
         Stop();
         _attempt = 0;
-        if (Wanted) Connect();
+        if (!_disposed && Wanted) Connect();
     }
 
     /// <summary>Reconnects if running, e.g. after the printer moved to a new address.</summary>
@@ -225,8 +236,12 @@ public sealed class CameraFeed : Observable, IDisposable
         _sinceKeyframe = [];
         _lastImage = null;
         _behind = false;
-        _pipeline?.Dispose();
-        _pipeline = null;
+        if (_pipeline is { } pipeline)
+        {
+            pipeline.Dispose();
+            Track(pipeline.Completion);
+            _pipeline = null;
+        }
         if (Frame is not null)
         {
             Frame = null;
@@ -236,13 +251,36 @@ public sealed class CameraFeed : Observable, IDisposable
         Detail = null;
     }
 
-    public void Dispose() => Stop();
+    public void Dispose()
+    {
+        _disposed = true;
+        Stop();
+    }
+
+    public static void CloseAll(IEnumerable<CameraFeed> feeds, TimeSpan timeout)
+    {
+        var stopping = new List<Task>();
+        foreach (var feed in feeds)
+        {
+            feed.Dispose();
+            stopping.Add(feed.WhenStopped);
+        }
+        Task.WhenAll(stopping).WaitAsync(timeout).GetAwaiter().GetResult();
+    }
+
+    private void Track(Task completion)
+    {
+        _stopping.RemoveAll(t => t.IsCompletedSuccessfully);
+        if (!completion.IsCompletedSuccessfully) _stopping.Add(completion);
+    }
 
     private void StopClient()
     {
+        CancelPictureCheck();
         if (_client is null) return;
         _client.OnEvent = null;
         _client.Stop();
+        Track(_client.Completion);
         _client = null;
     }
 
@@ -263,6 +301,7 @@ public sealed class CameraFeed : Observable, IDisposable
     private void Connect()
     {
         _retry = null;
+        if (_disposed) return;
         if (Availability() is { } reason)
         {
             State = new FeedState.Unavailable(reason);
@@ -279,7 +318,7 @@ public sealed class CameraFeed : Observable, IDisposable
             if (ReferenceEquals(client, _client)) Handle(e);
         };
         _client = client;
-        if (State is not FeedState.Live) State = new FeedState.Connecting();
+        State = new FeedState.Connecting();
         client.Start();
     }
 
@@ -297,7 +336,7 @@ public sealed class CameraFeed : Observable, IDisposable
                 if (!HasViewers) _behind = true;
                 else if (_behind) CatchUp(); // already includes this frame
                 else Pipeline.Decode(video.Frame);
-                BecameLive();
+                MonitorPictures();
                 break;
             case CameraEvent.Image image:
                 _lastImage = image.Jpeg;
@@ -310,7 +349,7 @@ public sealed class CameraFeed : Observable, IDisposable
                 {
                     _behind = true;
                 }
-                BecameLive();
+                MonitorPictures();
                 break;
             case CameraEvent.Failed failed:
                 Failed(failed.Failure);
@@ -320,20 +359,20 @@ public sealed class CameraFeed : Observable, IDisposable
 
     private void Failed(CameraFailure failure)
     {
-        _client = null;
-        _sinceKeyframe = [];
-        // The picture stays until the next one; that one must start at a keyframe.
-        _pipeline?.Reset();
+        Stop();
         if (failure.IsPermanent)
         {
             State = new FeedState.Failed(failure.Message, Retrying: false);
             return;
         }
         var delay = RetryDelays[Math.Min(_attempt, RetryDelays.Length - 1)];
-        _attempt++;
-        // A stream that was fine and dropped once reconnects quietly.
-        if (!(State is FeedState.Live && _attempt == 1)) State = new FeedState.Failed(failure.Message, Retrying: true);
-        _retry = _scheduler.After(delay, Connect);
+        if (_attempt < RetryDelays.Length - 1) _attempt++;
+        State = new FeedState.Failed(failure.Message, Retrying: true);
+        _retry = _scheduler.After(delay, () =>
+        {
+            _retry = null;
+            if (Wanted) Connect(); else Stop();
+        });
     }
 
     /// <summary>Brings the picture up to date after frames went undecoded: the last still, or the video since the
@@ -343,6 +382,33 @@ public sealed class CameraFeed : Observable, IDisposable
         _behind = false;
         if (_lastImage is { } jpeg) Pipeline.DecodeJpeg(jpeg);
         if (_sinceKeyframe.Count > 0) Pipeline.CatchUp(_sinceKeyframe);
+    }
+
+    private void CancelPictureCheck()
+    {
+        _pictureCheck?.Dispose();
+        _pictureCheck = null;
+    }
+
+    private void MonitorPictures()
+    {
+        if (!HasViewers)
+        {
+            BecameLive();
+            return;
+        }
+        if (_pictureCheck is not null) return;
+        _lastPicture = _scheduler.Now;
+        _pictureCheck = _scheduler.After(PictureTimeout, CheckPicture);
+    }
+
+    private void CheckPicture()
+    {
+        _pictureCheck = null;
+        if (!HasViewers || _client is null) return;
+        var remaining = PictureTimeout - (_scheduler.Now - _lastPicture);
+        if (remaining > TimeSpan.Zero) _pictureCheck = _scheduler.After(remaining, CheckPicture);
+        else Failed(new CameraFailure.TimedOut());
     }
 
     private void BecameLive()
@@ -371,6 +437,8 @@ public sealed class CameraFeed : Observable, IDisposable
             from.Release(frame);
             return;
         }
+        _lastPicture = _scheduler.Now;
+        BecameLive();
         var old = Frame;
         Frame = frame;
         FrameChanged?.Invoke();
@@ -381,14 +449,7 @@ public sealed class CameraFeed : Observable, IDisposable
     private void DecodeFailed(ICameraPipeline from, string message)
     {
         if (!ReferenceEquals(from, _pipeline)) return;
-        _retry?.Dispose();
-        _retry = null;
-        StopClient();
-        _sinceKeyframe = [];
-        _lastImage = null;
-        _behind = false;
-        from.Dispose();
-        _pipeline = null;
+        Stop();
         State = new FeedState.Failed(message, Retrying: false);
     }
 
